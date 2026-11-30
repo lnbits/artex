@@ -1,6 +1,6 @@
 variable "ARTEX_REVISION" { default = "becc47a58fa8859274a9fcd5cd9e599173f5445b" }
 variable "IMAGE" { default = "artex-runpod:local" }
-variable "BASE_IMAGE" { default = "vllm/vllm-openai:v0.34.0@sha256:20fdb089454afbb324efa4110a2c025ff7b27cc1a086e07aa580b18df8ad1ce1" }
+variable "BASE_IMAGE" { default = "vllm/vllm-openai:nightly@sha256:8e6e3752946ff2dde451b313cbaec2ea8e7b52221b21bfbcf53fb68dd4f4c42e" }
 variable "INSTALL_INFERENCE" { default = "1" }
 
 group "default" { targets = ["artex-runpod"] }

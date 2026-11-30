@@ -1,24 +1,26 @@
-"""Reject accidental dependency drift, allowing precisely the documented exceptions."""
+"""Verify the inference stack without replacing the model publisher's packages."""
 import importlib.metadata as md
+import platform
 import subprocess
+import sys
 import torch
 
-assert md.version("vllm") == "0.34.0"
-assert md.version("flashinfer-python") == "0.7.5"
-assert md.version("flashinfer-cubin") == "0.7.5"
-assert md.version("flashinfer-jit-cache") == "0.7.5+cu130"
-assert torch.version.cuda.startswith("13.0"), torch.version.cuda
-assert md.version("portalocker") == "4.4.2"
-assert md.version("nvidia-nccl-cu13") == "2.31.2"
-for name in ("opentelemetry-api", "opentelemetry-sdk", "opentelemetry-exporter-otlp"):
-    assert md.version(name) == "1.45.2"
-result = subprocess.run(["python3", "-m", "pip", "check"], text=True, capture_output=True)
-expected = {
-    "vllm 0.34.0 has requirement flashinfer-python==0.7.3, but you have flashinfer-python 0.7.5.",
-    # Official vLLM Dockerfile deliberately overrides NCCL for its DeepEPv2 build.
-    'torch 2.14.0 has requirement nvidia-nccl-cu13==2.30.7; platform_system == "Linux", but you have nvidia-nccl-cu13 2.31.2.',
+expected_vllm = "0.30.1rc1.dev558+g0cbac6cd1"
+assert md.version("vllm") == expected_vllm, md.version("vllm")
+assert md.version("torch").split("+")[0] == "2.13.0", md.version("torch")
+assert torch.version.cuda == "13.0", torch.version.cuda
+assert sys.version_info[:2] == (3, 12), sys.version
+# These two conflicts are already present in the publisher's immutable image.
+# Preserve its tested stack; reject any additional dependency drift.
+known = {
+    'torch 2.13.0+cu130 has requirement nvidia-nccl-cu13==2.29.7; platform_system == "Linux", but you have nvidia-nccl-cu13 2.30.7.',
+    'opentelemetry-exporter-otlp-common 0.66b0 has requirement opentelemetry-sdk~=1.45.0, but you have opentelemetry-sdk 1.40.0.',
 }
-lines = [line.strip() for line in result.stdout.splitlines() if line.strip()]
-if set(lines) != expected or result.returncode != 1:
-    raise SystemExit("Unexpected dependency check result:\n" + result.stdout + result.stderr)
-print("Verified vLLM/CUDA/kernel versions; only the documented FlashInfer and upstream NCCL pin exceptions remain.")
+result = subprocess.run([sys.executable, "-m", "pip", "check"], capture_output=True, text=True)
+conflicts = set(result.stdout.strip().splitlines()) if result.returncode else set()
+assert result.returncode in (0, 1) and not result.stderr.strip(), result.stderr
+assert conflicts <= known, "Unexpected dependency conflicts: " + str(conflicts - known)
+for conflict in sorted(conflicts):
+    print("Preserved base-image dependency exception: " + conflict)
+print(f"Verified vLLM {expected_vllm}, PyTorch {md.version('torch')}, "
+      f"CUDA {torch.version.cuda}, Python {platform.python_version()}")

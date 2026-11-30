@@ -18,6 +18,120 @@ ARTEX = "http://127.0.0.1:8789"
 VLLM = "http://127.0.0.1:8000"
 
 
+QWEN_MODEL = "Qwen/Qwen3-Coder-Next-FP8"
+GLM_MODEL = "12fn/GLM-5.3-Flash-NVFP4-W4A16-2x-RTX-PRO-6000"
+PROFILES = {
+    "qwen3-coder-next": {
+        "MODEL_ID": QWEN_MODEL,
+        "MODEL_REVISION": "da6e2ed27304dd39abadd9c82ef50e8de67bdd4c",
+        "TOOL_CALL_PARSER": "qwen3_coder", "TENSOR_PARALLEL_SIZE": "1",
+    },
+    "glm-5.3-flash": {
+        "MODEL_ID": GLM_MODEL,
+        "MODEL_REVISION": "99b40557d4dfb9c70cd7993d18f046dfd6914b3b",
+        "TOOL_CALL_PARSER": "glm47", "REASONING_PARSER": "glm47",
+        "TENSOR_PARALLEL_SIZE": "1",
+    },
+    # Explicit opt-in only: the native handover's two-SM120-GPU recipe.
+    "glm-5.3-flash-rtx6000": {
+        "MODEL_ID": GLM_MODEL,
+        "MODEL_REVISION": "99b40557d4dfb9c70cd7993d18f046dfd6914b3b",
+        "TOOL_CALL_PARSER": "glm47", "REASONING_PARSER": "glm47",
+        "TENSOR_PARALLEL_SIZE": "2", "DTYPE": "bfloat16",
+        "QUANTIZATION": "modelopt_mixed", "MOE_BACKEND": "humming",
+        "ATTENTION_BACKEND": "FLASHINFER_MLA_SPARSE_SM120",
+        "KV_CACHE_DTYPE": "fp8_ds_mla", "KV_CACHE_MEMORY_BYTES": "2415919104",
+        "GPU_MEMORY_UTILIZATION": "0.98", "MAX_NUM_SEQS": "8",
+        "DISABLE_CUSTOM_ALL_REDUCE": "1", "ENFORCE_EAGER": "0",
+        "ADDITIONAL_CONFIG": '{"kda_prefill_backend":"triton"}',
+        "KERNEL_CONFIG": '{"enable_flashinfer_autotune":false}',
+        "COMPILATION_CONFIG": '{"mode":0,"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":[1,2,4,8]}',
+        "LIMIT_MM_PER_PROMPT": '{"image":0,"video":0}',
+    },
+    "custom": {"TENSOR_PARALLEL_SIZE": "1"},
+}
+
+
+def worker_count(env):
+    value = env.get("ARTEX_WORKERS", "").strip()
+    if not value:
+        return None
+    if not value.isascii() or not value.isdecimal() or int(value) < 1:
+        raise ValueError("ARTEX_WORKERS must be a positive integer, or unset to keep ARTEX settings")
+    return int(value)
+
+
+def model_config(env):
+    model = env.get("MODEL_ID", "").strip()
+    profile = env.get("MODEL_PROFILE", "").strip()
+    if not profile:
+        checkpoint = model.rsplit("/", 1)[-1].lower()
+        if not model or checkpoint.startswith("qwen3-coder-next"):
+            profile = "qwen3-coder-next"
+        elif checkpoint.startswith("glm-5.3-flash"):
+            profile = "glm-5.3-flash"
+        else:
+            profile = "custom"
+    if profile not in PROFILES:
+        raise ValueError("MODEL_PROFILE must be one of: " + ", ".join(PROFILES))
+    defaults = dict(PROFILES[profile])
+    # An alternate checkpoint must never inherit the preset checkpoint's commit.
+    if model and model != defaults.get("MODEL_ID"):
+        defaults.pop("MODEL_REVISION", None)
+    if (model or defaults.get("MODEL_ID")) == GLM_MODEL and profile != "custom":
+        defaults.update(QUANTIZATION="modelopt_mixed", MOE_BACKEND="humming")
+    config = dict(defaults, MAX_MODEL_LEN="auto")
+    config.update(env)
+    config["MODEL_PROFILE"] = profile
+    config["MODEL_ID"] = model or defaults.get("MODEL_ID", "")
+    config["SERVED_MODEL_NAME"] = env.get("SERVED_MODEL_NAME") or config["MODEL_ID"]
+    config["MODEL_REVISION"] = config.get("MODEL_REVISION") or "main"
+    config["MAX_MODEL_LEN"] = config.get("MAX_MODEL_LEN") or "auto"
+    if not config["MODEL_ID"] or not config.get("TOOL_CALL_PARSER"):
+        raise ValueError("Custom models require MODEL_ID and TOOL_CALL_PARSER; choose a parser supported by vLLM")
+    length = config["MAX_MODEL_LEN"]
+    if length not in ("auto", "-1") and (not length.isdecimal() or int(length) < 32000):
+        raise ValueError("MAX_MODEL_LEN must be auto, -1, or at least 32000 for this ARTEX build")
+    worker_count(config)
+    return config
+
+
+def apply_worker_override():
+    workers = worker_count(os.environ)
+    if workers is None:
+        return
+    # The only interpolation is a validated integer. Fresh databases have no
+    # settings table yet; bootstrap applies this again after schema creation.
+    sql = f"""DO $$ BEGIN
+        IF to_regclass('public.settings') IS NOT NULL THEN
+            INSERT INTO settings(key, value) VALUES ('workers', '{workers}')
+            ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value;
+        END IF;
+    END $$;"""
+    subprocess.run(["psql", "-X", "-v", "ON_ERROR_STOP=1", "-c", sql],
+                   env=pg_env(), check=True, stdout=subprocess.DEVNULL, timeout=30)
+
+
+def served_context():
+    models = request(VLLM + "/v1/models", token=private_config()["vllm_key"])
+    model = next((item for item in models["data"] if item["id"] == os.environ["SERVED_MODEL_NAME"]), None)
+    if model is None:
+        raise RuntimeError("vLLM did not serve the configured model")
+    length = model.get("max_model_len")
+    if not isinstance(length, int) or length < 32000:
+        raise RuntimeError(f"vLLM reported context {length!r}; this ARTEX build needs at least 32000 tokens. "
+                           "Use a smaller model or more GPU memory.")
+    # The legacy ARTEX API accepts decimal K tokens, capped at 1M.
+    return length, min(length // 1000, 1000)
+
+
+def align_saved_model(context_k):
+    subprocess.run(["psql", "-X", "-v", "ON_ERROR_STOP=1",
+                    "-v", "model=" + os.environ["SERVED_MODEL_NAME"], "-v", "context_k=" + str(context_k),
+                    "-f", str(Path(__file__).with_name("align-model.sql"))],
+                   env=pg_env(), check=True, stdout=subprocess.DEVNULL, timeout=30)
+
+
 def request(url, body=None, token=None, timeout=10, raw=False, method=None):
     headers = {"Content-Type": "application/json"}
     if token:
@@ -66,7 +180,16 @@ def database_ready():
                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5).returncode == 0
 
 
+def restore_artex_defaults():
+    # Worker counts are captured when ARTEX restores task loops, so migrate first.
+    # Bootstrap also calls this after schema creation on a fresh database.
+    subprocess.run(["psql", "-X", "-v", "ON_ERROR_STOP=1", "-f",
+                    str(Path(__file__).with_name("restore-defaults.sql"))],
+                   env=pg_env(), check=True, stdout=subprocess.DEVNULL, timeout=30)
+
+
 def init():
+    os.environ.update(model_config(os.environ))
     password = os.environ.pop("ARTEX_PASSWORD", "")
     if len(password) < 16 or len(password.encode()) > 72:
         raise ValueError("Set ARTEX_PASSWORD to a secret of at least 16 characters and at most 72 UTF-8 bytes")
@@ -88,7 +211,7 @@ def init():
     config = {"password": password, "vllm_key": key, "hf_token": os.environ.pop("HF_TOKEN", "")}
     (RUN / "secrets.json").write_text(json.dumps(config))
     (RUN / "secrets.json").chmod(0o600)
-    for path in ("/opt/models", "/opt/cache", "/app/data", "/opt/state/keys"):
+    for path in (os.environ.get("HF_HOME", "/workspace/huggingface"), "/opt/cache", "/app/data", "/opt/state/keys"):
         Path(path).mkdir(parents=True, exist_ok=True)
     # Supervisor gets no admin/model-download credentials in its environment.
     child = subprocess.Popen(["/usr/bin/supervisord", "-c", "/opt/runpod/supervisord.conf"])
@@ -104,8 +227,7 @@ def postgres():
                POSTGRES_INITDB_ARGS="--auth-host=scram-sha-256 --auth-local=trust --encoding=UTF8 --locale=C.UTF-8",
                PGHOST="/var/run/postgresql")
     argv = ["postgres-entrypoint.sh", "postgres", "-c", "listen_addresses=127.0.0.1",
-            "-c", "unix_socket_permissions=0700", "-c", "password_encryption=scram-sha-256",
-            "-c", "shared_buffers=256MB", "-c", "max_connections=100"]
+            "-c", "unix_socket_permissions=0700", "-c", "password_encryption=scram-sha-256"]
     os.execvpe(argv[0], argv, env)
 
 
@@ -133,26 +255,31 @@ def model_path():
 
 
 def vllm_args(path, env):
+    config = model_config(env)
     args = ["vllm", "serve", path, "--host", "127.0.0.1", "--port", "8000",
-            "--served-model-name", env.get("SERVED_MODEL_NAME", "artex-local"),
-            "--enable-auto-tool-choice", "--tokenizer-mode", "auto",
-            "--disable-custom-all-reduce", "--no-enable-flashinfer-autotune",
-            "--limit-mm-per-prompt", '{"image":0,"video":0}',
-            "--safetensors-load-strategy", "lazy"]
-    options = {"TENSOR_PARALLEL_SIZE": ("--tensor-parallel-size", "2"),
-               "MAX_MODEL_LEN": ("--max-model-len", "65536"),
-               "CPU_OFFLOAD_GB": ("--cpu-offload-gb", "24"),
-               "MAX_NUM_SEQS": ("--max-num-seqs", "2"),
-               "MAX_NUM_BATCHED_TOKENS": ("--max-num-batched-tokens", "2048"),
-               "KV_CACHE_DTYPE": ("--kv-cache-dtype", "fp8"),
-               "TOOL_CALL_PARSER": ("--tool-call-parser", "glm47"),
-               "REASONING_PARSER": ("--reasoning-parser", "glm45")}
-    for key, (flag, default) in options.items():
-        args += [flag, env.get(key, default)]
-    if env.get("ENFORCE_EAGER", "1") == "1":
-        args.append("--enforce-eager")
-    if env.get("GPU_MEMORY_UTILIZATION"):
-        args += ["--gpu-memory-utilization", env["GPU_MEMORY_UTILIZATION"]]
+            "--served-model-name", config["SERVED_MODEL_NAME"], "--enable-auto-tool-choice"]
+    options = {
+        "TENSOR_PARALLEL_SIZE": "--tensor-parallel-size", "MAX_MODEL_LEN": "--max-model-len",
+        "MAX_NUM_SEQS": "--max-num-seqs", "GPU_MEMORY_UTILIZATION": "--gpu-memory-utilization",
+        "KV_CACHE_MEMORY_BYTES": "--kv-cache-memory-bytes", "KV_CACHE_DTYPE": "--kv-cache-dtype",
+        "TOOL_CALL_PARSER": "--tool-call-parser", "REASONING_PARSER": "--reasoning-parser",
+        "DTYPE": "--dtype", "QUANTIZATION": "--quantization", "MOE_BACKEND": "--moe-backend",
+        "ATTENTION_BACKEND": "--attention-backend", "ADDITIONAL_CONFIG": "--additional-config",
+        "KERNEL_CONFIG": "--kernel-config", "COMPILATION_CONFIG": "--compilation-config",
+        "LIMIT_MM_PER_PROMPT": "--limit-mm-per-prompt",
+    }
+    for key, flag in options.items():
+        if config.get(key):
+            args += [flag, config[key]]
+    for key, flag in (("ENFORCE_EAGER", "enforce-eager"),
+                      ("DISABLE_CUSTOM_ALL_REDUCE", "disable-custom-all-reduce")):
+        value = config.get(key, "").lower()
+        if value in ("1", "true"):
+            args.append("--" + flag)
+        elif value in ("0", "false"):
+            args.append("--no-" + flag)
+        elif value:
+            raise ValueError(key + " must be 1/true, 0/false, or empty")
     return args
 
 
@@ -167,18 +294,25 @@ def vllm():
 
 def artex():
     wait_for("PostgreSQL", database_ready)
+    restore_artex_defaults()
+    apply_worker_override()
     # Do not resume saved audit tasks while the model is still loading.
     wait_for("vLLM before ARTEX startup", lambda: request(VLLM + "/health", raw=True) is not None)
+    length, context_k = served_context()
+    align_saved_model(context_k)
+    print(f"Inference context: {length} tokens; ARTEX context: {context_k}K", flush=True)
     env = dict(os.environ, ARTEX_PG_HOST="127.0.0.1", ARTEX_PG_PORT="5432", ARTEX_PG_USER="artex",
                ARTEX_PG_PASSWORD=pg_env()["PGPASSWORD"], ARTEX_PG_DBNAME="artex", ARTEX_PG_SSLMODE="disable",
                ARTEX_LLM_PROVIDER="openai", ARTEX_LLM_MODEL=os.environ["SERVED_MODEL_NAME"],
                ARTEX_LLM_BASE_URL=VLLM + "/v1", OPENAI_API_KEY=private_config()["vllm_key"],
                ARTEX_LLM_PRIVATE_ENDPOINTS="127.0.0.1:8000", ARTEX_SKILL_DIR="/app/skills")
-    os.execve("/app/artex", ["/app/artex", "-addr", "127.0.0.1:8789", "-proxy", "", "-data", "/app/data"], env)
+    os.execve("/app/artex", ["/app/artex", "-addr", "127.0.0.1:8789", "-proxy", "127.0.0.1:8788", "-data", "/app/data"], env)
 
 
 def bootstrap():
     wait_for("ARTEX database readiness", lambda: request(ARTEX + "/api/ready").get("ready"))
+    restore_artex_defaults()
+    apply_worker_override()
     config = private_config()
     if not request(ARTEX + "/api/auth/status")["initialized"]:
         log = (RUN / "artex.log").read_text(errors="replace")
@@ -189,21 +323,25 @@ def bootstrap():
     # Check the configured secret also works after a restart. Never overwrite existing authentication.
     token = request(ARTEX + "/api/auth/login", {"username": "ARTEX", "password": config["password"]})["token"]
     request(ARTEX + "/api/tasks", token=token)
-    # ARTEX defaults to 200K; explicitly align compaction with the smaller server.
-    context_k = int(os.environ["MAX_MODEL_LEN"]) // 1000
-    if context_k < 32:
-        raise ValueError("This ARTEX build needs MAX_MODEL_LEN >= 32000 for its compaction floor")
-    request(ARTEX + "/api/llm", {
+    # Use the engine's actual memory-fitted context, not the requested "auto".
+    _, context_k = served_context()
+    current = request(ARTEX + "/api/llm", token=token)
+    model_config = {
         "provider": "openai", "model": os.environ["SERVED_MODEL_NAME"],
         "base_url": VLLM + "/v1", "api_key": config["vllm_key"],
         "context_window_k": context_k,
-        "reasoning_effort": os.environ.get("ARTEX_REASONING_EFFORT", "high"),
-    }, token)
-    request(ARTEX + "/api/settings", {
-        "workers": int(os.environ.get("ARTEX_WORKERS", "1")),
-        "task_concurrency_enabled": True, "task_concurrency_limit": 1,
-        "web_search_enabled": False,
-    }, token, method="PUT")
+    }
+    same_route = (current.get("provider") == "openai" and
+                  current.get("base_url") == VLLM + "/v1")
+    if not (same_route and current.get("configured") and
+            current.get("model") == model_config["model"] and
+            current.get("context_window_k") == context_k):
+        if same_route and current.get("model") == model_config["model"]:
+            # Changing required model/context wiring must preserve UI preferences.
+            for key in ("reasoning_effort", "thinking_type", "rate_per_second", "rate_per_minute", "proxy"):
+                if key in current:
+                    model_config[key] = current[key]
+        request(ARTEX + "/api/llm", model_config, token)
     (RUN / "auth-ready").touch()
     wait_for("vLLM", lambda: request(VLLM + "/health", raw=True) is not None)
     models = request(VLLM + "/v1/models", token=config["vllm_key"])
@@ -213,7 +351,13 @@ def bootstrap():
     wait_for("public gateway", lambda: request("http://127.0.0.1:8787/api/ready").get("ready"))
     print("READY: ARTEX, PostgreSQL and vLLM. Sign in as ARTEX with your template secret.", flush=True)
     if os.environ.get("GPU_INTEGRATION_TEST") == "1":
-        subprocess.run([sys.executable, "/opt/runpod/gpu-integration.py"], check=True)
+        # Acceptance failures are diagnostics, not service failures. Keep the
+        # health watchdog alive so users can inspect failures without a reboot loop.
+        result = subprocess.run([sys.executable, "/opt/runpod/gpu-integration.py"], check=False)
+        if result.returncode:
+            print("GPU acceptance test failed; services remain available. Inspect "
+                  "/app/data/integration-results/result.json. Audit capability is not validated.",
+                  file=sys.stderr, flush=True)
     failures = 0
     while True:
         time.sleep(30)

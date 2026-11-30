@@ -22,13 +22,13 @@ class Handler(BaseHTTPRequestHandler):
             return self.send({})
         if not self.authorized():
             return self.send({}, 401)
-        self.send({"data": [{"id": "artex-local", "max_model_len": 65536}]})
+        self.send({"data": [{"id": os.environ["SERVED_MODEL_NAME"], "max_model_len": int(os.environ.get("MOCK_CONTEXT", "98304"))}]})
 
     def do_POST(self):
         if not self.authorized():
             return self.send({}, 401)
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-        common = {"id": "cpu-mock", "model": "artex-local", "created": 1}
+        common = {"id": "cpu-mock", "model": os.environ["SERVED_MODEL_NAME"], "created": 1}
         if body.get("stream"):
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")

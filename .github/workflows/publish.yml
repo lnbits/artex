@@ -30,7 +30,9 @@ jobs:
           IMAGE: artex-runpod:cpu-test
         run: bash scripts/build.sh
       - name: Test actual services with a mock model
-        run: python3 tests/cpu-smoke.py
+        run: |
+          python3 tests/cpu-smoke.py
+          CPU_TEST_MODEL_ID=12fn/GLM-5.3-Flash-NVFP4-W4A16-2x-RTX-PRO-6000 CPU_TEST_WORKERS=6 python3 tests/cpu-smoke.py
       - name: Export tested upstream ARTEX build
         run: |
           mkdir -p .build/artex/out
@@ -157,9 +159,14 @@ jobs:
             printf 'Pull locally:\n\n```bash\ndocker pull %s\n```\n\n' "$pinned_image"
             printf 'CPU service tests passed before publication. GPU inference and audit quality require the RunPod integration test.\n'
           } > release-notes.md
+          release_flags=()
+          if [[ "$RELEASE_TAG" == *-* ]]; then
+            release_flags+=(--prerelease --latest=false)
+          fi
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
             gh release upload "$RELEASE_TAG" image.txt --clobber
+            gh release edit "$RELEASE_TAG" --notes-file release-notes.md "${release_flags[@]}"
           else
             gh release create "$RELEASE_TAG" image.txt --verify-tag \
-              --title "$RELEASE_TAG" --notes-file release-notes.md
+              --title "$RELEASE_TAG" --notes-file release-notes.md "${release_flags[@]}"
           fi
