@@ -13,3 +13,11 @@ Recorded 2026-11-29. This file separates executed checks from tests supplied for
 - Dependency validation: **passed with the two explicit exceptions documented in README**: the requested FlashInfer override and the official image's intentional NCCL override. Added FlashInfer's required Portalocker 4.4.2, aligned OpenTelemetry packages and removed the unused LMCache addon that required an incompatible older OpenTelemetry API. All other `pip check` conflicts are rejected.
 - RunPod GPU integration: **not run**. No target GPU hardware was used. Real GLM inference, tool calling, context fit, offload performance and model-driven repository audit remain unverified.
 - GHCR publication / saved RunPod template: **not performed**. Workflow and template configuration are provided; this folder has no configured remote repository or RunPod account.
+
+## CI follow-up — 2026-11-30
+
+- [Workflow run 46412150928](https://github.com/lnbits/artex/actions/runs/46412150928), commit `27356ab721d2ebfaa5b730ce5907cc5dc90ff15f`: **passed** on the public repository's standard `ubuntu-24.04` runner, without a paid runner or `ARTEX_BUILD_RUNNER` override. The CPU job built upstream ARTEX and passed its service smoke test; the publish job reused that exact binary/assets, built the full production image, passed dependency checks and pushed it to GHCR.
+- Runner storage: this run received a 145 GiB root disk. Pinned cleanup/pooling actions made a 117 GiB Docker filesystem. The earlier failed runner had a 72 GiB root disk; fitting the full build on that smaller layout has not been verified.
+- Published image: `ghcr.io/lnbits/artex:sha-27356ab721d2ebfaa5b730ce5907cc5dc90ff15f`; manifest index digest `sha256:db0e4d60afe7454e2109e0757a4a6f00217c54a1ba9471826bfb3b15fb12df55`. Anonymous manifest inspection returned HTTP 401: make the GHCR package public or configure RunPod registry credentials before deployment.
+- Local artifact-reuse build and real ARTEX/PostgreSQL CPU smoke test: **passed**. Workflow lint and Bake context overrides: **passed**.
+- This was a branch/manual verification, so the tag-only GitHub Release job was correctly skipped. No RunPod GPU test was performed.
