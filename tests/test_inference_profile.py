@@ -103,6 +103,15 @@ class HandoverProfileTests(unittest.TestCase):
         self.assertEqual(service.worker_count({'ARTEX_WORKERS': '6'}), 6)
         self.assertEqual(service.worker_count({'ARTEX_WORKERS': '1'}), 1)
 
+    def test_none_disables_local_model_configuration(self):
+        for value in ('None', 'none', ' NONE '):
+            config = service.model_config({'MODEL_ID': value, 'ARTEX_WORKERS': '6'})
+            self.assertFalse(service.local_inference_enabled(config))
+            self.assertNotIn('MODEL_REVISION', config)
+            self.assertNotIn('SERVED_MODEL_NAME', config)
+        self.assertTrue(service.local_inference_enabled({}))
+        self.assertTrue(service.local_inference_enabled({'MODEL_ID': ''}))
+
     def test_template_keeps_model_cache_on_workspace_volume(self):
         template = json.loads((ROOT / 'runpod/template.json').read_text())
         self.assertEqual(template['disk'], 100)

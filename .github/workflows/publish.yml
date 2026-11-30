@@ -32,6 +32,7 @@ jobs:
       - name: Test actual services with a mock model
         run: |
           python3 tests/cpu-smoke.py
+          python3 tests/hosted-smoke.py
           CPU_TEST_MODEL_ID=12fn/GLM-5.3-Flash-NVFP4-W4A16-2x-RTX-PRO-6000 CPU_TEST_WORKERS=6 python3 tests/cpu-smoke.py
       - name: Export tested upstream ARTEX build
         run: |

@@ -109,6 +109,30 @@ class LifecycleTests(unittest.TestCase):
         writes = self.run_bootstrap(current_llm=current)
         self.assertNotIn('reasoning_effort', writes[0])
 
+    def test_hosted_bootstrap_never_contacts_local_inference_or_rewrites_provider(self):
+        def response(url, *args, **kwargs):
+            if url.endswith('/api/auth/status'):
+                return {'initialized': True}
+            if url.endswith('/api/auth/login'):
+                return {'token': 'test-token'}
+            self.assertFalse(url.startswith(service.VLLM), url)
+            self.assertFalse(url.endswith('/api/llm'), url)
+            return {}
+        with tempfile.TemporaryDirectory() as directory, \
+             patch.object(service, 'RUN', Path(directory)), \
+             patch.dict(os.environ, {'MODEL_ID': 'None', 'GPU_INTEGRATION_TEST': '1'}, clear=True), \
+             patch.object(service, 'private_config', return_value={'password': 'test'}), \
+             patch.object(service, 'request', side_effect=response), \
+             patch.object(service, 'restore_artex_defaults'), \
+             patch.object(service, 'apply_worker_override'), \
+             patch.object(service, 'wait_for'), \
+             patch.object(service.subprocess, 'run') as run, \
+             patch.object(service.time, 'sleep', side_effect=StopWatchdog):
+            with self.assertRaises(StopWatchdog):
+                service.bootstrap()
+            run.assert_not_called()
+            self.assertTrue((service.RUN / 'ready').exists())
+
     def test_paused_audit_is_not_paused_twice(self):
         with patch.object(acceptance, 'request') as request:
             acceptance.cleanup_audit({'id': '1', 'status': 'paused'}, 'test-token')

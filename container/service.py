@@ -52,6 +52,11 @@ PROFILES = {
 }
 
 
+def local_inference_enabled(env=None):
+    env = os.environ if env is None else env
+    return env.get("MODEL_ID", "").strip().lower() != "none"
+
+
 def worker_count(env):
     value = env.get("ARTEX_WORKERS", "").strip()
     if not value:
@@ -62,6 +67,9 @@ def worker_count(env):
 
 
 def model_config(env):
+    if not local_inference_enabled(env):
+        worker_count(env)
+        return dict(env, MODEL_ID="None")
     model = env.get("MODEL_ID", "").strip()
     profile = env.get("MODEL_PROFILE", "").strip()
     if not profile:
@@ -190,6 +198,7 @@ def restore_artex_defaults():
 
 def init():
     os.environ.update(model_config(os.environ))
+    os.environ["RUN_LOCAL_VLLM"] = "true" if local_inference_enabled() else "false"
     password = os.environ.pop("ARTEX_PASSWORD", "")
     if len(password) < 16 or len(password.encode()) > 72:
         raise ValueError("Set ARTEX_PASSWORD to a secret of at least 16 characters and at most 72 UTF-8 bytes")
@@ -284,6 +293,8 @@ def vllm_args(path, env):
 
 
 def vllm():
+    if not local_inference_enabled():
+        raise RuntimeError("Local inference is disabled by MODEL_ID=None")
     path = model_path()
     args = vllm_args(path, os.environ)
     env = dict(os.environ, VLLM_API_KEY=private_config()["vllm_key"], HF_HUB_OFFLINE="1")
@@ -296,16 +307,18 @@ def artex():
     wait_for("PostgreSQL", database_ready)
     restore_artex_defaults()
     apply_worker_override()
-    # Do not resume saved audit tasks while the model is still loading.
-    wait_for("vLLM before ARTEX startup", lambda: request(VLLM + "/health", raw=True) is not None)
-    length, context_k = served_context()
-    align_saved_model(context_k)
-    print(f"Inference context: {length} tokens; ARTEX context: {context_k}K", flush=True)
     env = dict(os.environ, ARTEX_PG_HOST="127.0.0.1", ARTEX_PG_PORT="5432", ARTEX_PG_USER="artex",
                ARTEX_PG_PASSWORD=pg_env()["PGPASSWORD"], ARTEX_PG_DBNAME="artex", ARTEX_PG_SSLMODE="disable",
-               ARTEX_LLM_PROVIDER="openai", ARTEX_LLM_MODEL=os.environ["SERVED_MODEL_NAME"],
-               ARTEX_LLM_BASE_URL=VLLM + "/v1", OPENAI_API_KEY=private_config()["vllm_key"],
-               ARTEX_LLM_PRIVATE_ENDPOINTS="127.0.0.1:8000", ARTEX_SKILL_DIR="/app/skills")
+               ARTEX_SKILL_DIR="/app/skills")
+    if local_inference_enabled():
+        # Do not resume saved audit tasks while the local model is still loading.
+        wait_for("vLLM before ARTEX startup", lambda: request(VLLM + "/health", raw=True) is not None)
+        length, context_k = served_context()
+        align_saved_model(context_k)
+        print(f"Inference context: {length} tokens; ARTEX context: {context_k}K", flush=True)
+        env.update(ARTEX_LLM_PROVIDER="openai", ARTEX_LLM_MODEL=os.environ["SERVED_MODEL_NAME"],
+                   ARTEX_LLM_BASE_URL=VLLM + "/v1", OPENAI_API_KEY=private_config()["vllm_key"],
+                   ARTEX_LLM_PRIVATE_ENDPOINTS="127.0.0.1:8000")
     os.execve("/app/artex", ["/app/artex", "-addr", "127.0.0.1:8789", "-proxy", "127.0.0.1:8788", "-data", "/app/data"], env)
 
 
@@ -323,34 +336,38 @@ def bootstrap():
     # Check the configured secret also works after a restart. Never overwrite existing authentication.
     token = request(ARTEX + "/api/auth/login", {"username": "ARTEX", "password": config["password"]})["token"]
     request(ARTEX + "/api/tasks", token=token)
-    # Use the engine's actual memory-fitted context, not the requested "auto".
-    _, context_k = served_context()
-    current = request(ARTEX + "/api/llm", token=token)
-    model_config = {
-        "provider": "openai", "model": os.environ["SERVED_MODEL_NAME"],
-        "base_url": VLLM + "/v1", "api_key": config["vllm_key"],
-        "context_window_k": context_k,
-    }
-    same_route = (current.get("provider") == "openai" and
-                  current.get("base_url") == VLLM + "/v1")
-    if not (same_route and current.get("configured") and
-            current.get("model") == model_config["model"] and
-            current.get("context_window_k") == context_k):
-        if same_route and current.get("model") == model_config["model"]:
-            # Changing required model/context wiring must preserve UI preferences.
-            for key in ("reasoning_effort", "thinking_type", "rate_per_second", "rate_per_minute", "proxy"):
-                if key in current:
-                    model_config[key] = current[key]
-        request(ARTEX + "/api/llm", model_config, token)
+    if local_inference_enabled():
+        # Use the engine's actual memory-fitted context, not the requested "auto".
+        _, context_k = served_context()
+        current = request(ARTEX + "/api/llm", token=token)
+        model_config = {
+            "provider": "openai", "model": os.environ["SERVED_MODEL_NAME"],
+            "base_url": VLLM + "/v1", "api_key": config["vllm_key"],
+            "context_window_k": context_k,
+        }
+        same_route = (current.get("provider") == "openai" and
+                      current.get("base_url") == VLLM + "/v1")
+        if not (same_route and current.get("configured") and
+                current.get("model") == model_config["model"] and
+                current.get("context_window_k") == context_k):
+            if same_route and current.get("model") == model_config["model"]:
+                # Changing required model/context wiring must preserve UI preferences.
+                for key in ("reasoning_effort", "thinking_type", "rate_per_second", "rate_per_minute", "proxy"):
+                    if key in current:
+                        model_config[key] = current[key]
+            request(ARTEX + "/api/llm", model_config, token)
+        wait_for("vLLM", lambda: request(VLLM + "/health", raw=True) is not None)
+        models = request(VLLM + "/v1/models", token=config["vllm_key"])
+        if os.environ["SERVED_MODEL_NAME"] not in [m["id"] for m in models["data"]]:
+            raise RuntimeError("vLLM did not serve the configured model")
     (RUN / "auth-ready").touch()
-    wait_for("vLLM", lambda: request(VLLM + "/health", raw=True) is not None)
-    models = request(VLLM + "/v1/models", token=config["vllm_key"])
-    if os.environ["SERVED_MODEL_NAME"] not in [m["id"] for m in models["data"]]:
-        raise RuntimeError("vLLM did not serve the configured model")
     (RUN / "ready").touch()
     wait_for("public gateway", lambda: request("http://127.0.0.1:8787/api/ready").get("ready"))
-    print("READY: ARTEX, PostgreSQL and vLLM. Sign in as ARTEX with your template secret.", flush=True)
-    if os.environ.get("GPU_INTEGRATION_TEST") == "1":
+    if local_inference_enabled():
+        print("READY: ARTEX, PostgreSQL and vLLM. Sign in as ARTEX with your template secret.", flush=True)
+    else:
+        print("READY: ARTEX and PostgreSQL (hosted AI). Sign in as ARTEX and configure System > LLM.", flush=True)
+    if local_inference_enabled() and os.environ.get("GPU_INTEGRATION_TEST") == "1":
         # Acceptance failures are diagnostics, not service failures. Keep the
         # health watchdog alive so users can inspect failures without a reboot loop.
         result = subprocess.run([sys.executable, "/opt/runpod/gpu-integration.py"], check=False)
@@ -384,7 +401,8 @@ def health():
         raise RuntimeError("ARTEX is not ready")
     if not request(ARTEX + "/api/auth/status").get("initialized"):
         raise RuntimeError("ARTEX authentication is not initialized")
-    request(VLLM + "/health", raw=True)
+    if local_inference_enabled():
+        request(VLLM + "/health", raw=True)
 
 
 if __name__ == "__main__":
