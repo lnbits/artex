@@ -2,7 +2,7 @@
 
 One image: the official vLLM CUDA 13 image, ARTEX's unmodified Docker build stage (embedded UI), PostgreSQL 16, Supervisor and a small Nginx gateway. No Docker daemon, model weights, runtime package installation, or network volumes inside the pod.
 
-**Status:** production image built locally and CPU service tests passed against it; see [validation](VALIDATION.md) for the exact checks. The two-GPU inference, 65,536-token capacity and audit quality are not yet verified on RunPod. Do not treat a successful image build as GPU certification.
+**Status:** production image built locally and on GitHub Actions, with a successful GHCR push; CPU service tests passed; see [validation](VALIDATION.md) for the exact checks. The two-GPU inference, 65,536-token capacity and audit quality are not yet verified on RunPod. Do not treat a successful image build as GPU certification.
 
 ## Build and publish once
 
@@ -13,11 +13,11 @@ IMAGE=ghcr.io/OWNER/REPOSITORY:VERSION bash scripts/build.sh --push
 
 Requires Docker Buildx and adequate builder disk (allow 120 GiB free). Push this folder to your GitHub repository's `main` branch: [the workflow](.github/workflows/publish.yml) runs the CPU service test, then builds and publishes `ghcr.io/<lowercase-owner>/<lowercase-repository>:sha-<full-commit>`. It uses `GITHUB_TOKEN`; no registry password is needed in Actions. Make the GHCR package public, or save GHCR pull credentials in RunPod. Use an immutable commit tag or digest in the saved template. Retain upstream's AGPL license and provide the pinned ARTEX source when distributing the image.
 
-**GitHub build storage:** CI uses the standard `ubuntu-24.04` runner. Before the inference build, pinned disk-reclamation actions remove unused hosted software and pool available root/temp disk space under `/var/lib/docker`. BuildKit runs one build step at a time, and the publish job reuses the ARTEX binary/assets already built and tested by the CPU job. It pushes directly to GHCR without loading another image copy into Docker. Model weights are still downloaded only on the pod. The previous fixed 120 GiB CI gate has been removed.
+**GitHub build storage:** CI uses the standard `ubuntu-24.04` runner. The [verified public-repository run](https://github.com/lnbits/artex/actions/runs/46412150928) received a 145 GiB root disk and made 117 GiB available to Docker after cleanup/pooling. This does not establish that the earlier 72 GiB runner can fit the build. Before the inference build, pinned disk-reclamation actions remove unused hosted software and pool available root/temp disk space under `/var/lib/docker`. BuildKit runs one build step at a time, and the publish job reuses the ARTEX binary/assets already built and tested by the CPU job. It pushes directly to GHCR without loading another image copy into Docker. Model weights are still downloaded only on the pod. The previous fixed 120 GiB CI gate has been removed.
 
-No paid runner or repository variable is required for this configuration. To use your own dedicated Linux x64 Docker runner instead, set the repository Actions variable `ARTEX_BUILD_RUNNER` to its label; hosted-runner disk cleanup is then skipped. Local builds still use `scripts/build.sh` and benefit from more free disk (120 GiB remains a conservative allowance for a full uncached local build).
+No paid runner or repository variable was needed for the verified public-repository build. To use your own dedicated Linux x64 Docker runner instead, set the repository Actions variable `ARTEX_BUILD_RUNNER` to its label; hosted-runner disk cleanup is then skipped. Local builds still use `scripts/build.sh` and benefit from more free disk (120 GiB remains a conservative allowance for a full uncached local build).
 
-After committing a workflow fix, push a **new tag** (for example `v0.1.1`). Re-running an old tag uses the workflow saved at that old commit.
+After committing a workflow fix, push a **new tag** (for example `v0.3.0`). Re-running an old tag uses the workflow saved at that old commit.
 
 To publish a versioned image and GitHub Release, commit these files to your GitHub repository and push a tag:
 
