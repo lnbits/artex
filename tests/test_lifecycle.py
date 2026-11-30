@@ -27,22 +27,27 @@ class StopWatchdog(Exception):
     pass
 
 class LifecycleTests(unittest.TestCase):
-    def run_bootstrap(self, health_error=None):
+    def run_bootstrap(self, health_error=None, current_llm=None, actual_context=262144):
         def response(url, *args, **kwargs):
             if url.endswith('/api/auth/status'):
                 return {'initialized': True}
             if url.endswith('/api/auth/login'):
                 return {'token': 'test-token'}
+            if url.endswith('/api/llm'):
+                return current_llm or {}
             if url.endswith('/v1/models'):
-                return {'data': [{'id': 'test-model'}]}
+                return {'data': [{'id': 'test-model', 'max_model_len': actual_context}]}
             return {}
 
         with tempfile.TemporaryDirectory() as directory, \
              patch.object(service, 'RUN', Path(directory)), \
-             patch.dict(os.environ, {'MAX_MODEL_LEN': '65536', 'SERVED_MODEL_NAME': 'test-model',
-                                     'GPU_INTEGRATION_TEST': '1'}, clear=True), \
+             patch.dict(os.environ, {'MAX_MODEL_LEN': 'auto', 'SERVED_MODEL_NAME': 'test-model',
+                                     'GPU_INTEGRATION_TEST': '1',
+                                     'ARTEX_REASONING_EFFORT': 'low'}, clear=True), \
              patch.object(service, 'private_config', return_value={'password': 'test', 'vllm_key': 'test'}), \
-             patch.object(service, 'request', side_effect=response), \
+             patch.object(service, 'request', side_effect=response) as request, \
+             patch.object(service, 'restore_artex_defaults'), \
+             patch.object(service, 'apply_worker_override'), \
              patch.object(service, 'wait_for'), \
              patch.object(service.subprocess, 'run', return_value=subprocess.CompletedProcess([], 1)), \
              patch.object(service, 'health', side_effect=health_error) as health, \
@@ -57,12 +62,52 @@ class LifecycleTests(unittest.TestCase):
                     service.bootstrap()
                 health.assert_called_once()
             self.assertIn('Audit capability is not validated', errors.getvalue())
+            self.assertFalse(any(call.args[0].endswith('/api/settings') for call in request.call_args_list))
+            return [call.args[1] for call in request.call_args_list
+                    if call.args[0].endswith('/api/llm') and len(call.args) > 1]
+
 
     def test_failed_acceptance_keeps_health_watchdog_running(self):
         self.run_bootstrap()
 
     def test_service_failure_still_fails_after_acceptance_failure(self):
         self.run_bootstrap(RuntimeError('model unavailable'))
+
+    def test_legacy_environment_does_not_force_reasoning(self):
+        writes = self.run_bootstrap()
+        self.assertEqual(len(writes), 1)
+        self.assertNotIn('reasoning_effort', writes[0])
+
+    def test_restart_preserves_configured_model_preferences(self):
+        current = {'configured': True, 'provider': 'openai', 'model': 'test-model',
+                   'base_url': service.VLLM + '/v1', 'context_window_k': 262,
+                   'reasoning_effort': 'high', 'rate_per_minute': 12}
+        self.assertEqual(self.run_bootstrap(current_llm=current), [])
+
+    def test_context_alignment_preserves_model_preferences(self):
+        current = {'configured': True, 'provider': 'openai', 'model': 'test-model',
+                   'base_url': service.VLLM + '/v1', 'context_window_k': 200,
+                   'reasoning_effort': 'high', 'rate_per_minute': 12}
+        writes = self.run_bootstrap(current_llm=current)
+        self.assertEqual(len(writes), 1)
+        self.assertEqual(writes[0]['context_window_k'], 262)
+        self.assertEqual(writes[0]['reasoning_effort'], 'high')
+        self.assertEqual(writes[0]['rate_per_minute'], 12)
+
+    def test_automatic_context_uses_engine_reported_capacity(self):
+        writes = self.run_bootstrap(actual_context=98304)
+        self.assertEqual(writes[0]['context_window_k'], 98)
+
+    def test_context_is_capped_at_legacy_artex_limit(self):
+        writes = self.run_bootstrap(actual_context=2097152)
+        self.assertEqual(writes[0]['context_window_k'], 1000)
+
+    def test_model_switch_does_not_copy_old_reasoning_preferences(self):
+        current = {'configured': True, 'provider': 'openai', 'model': 'old-model',
+                   'base_url': service.VLLM + '/v1', 'context_window_k': 262,
+                   'reasoning_effort': 'high'}
+        writes = self.run_bootstrap(current_llm=current)
+        self.assertNotIn('reasoning_effort', writes[0])
 
     def test_paused_audit_is_not_paused_twice(self):
         with patch.object(acceptance, 'request') as request:
