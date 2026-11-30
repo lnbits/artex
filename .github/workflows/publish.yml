@@ -34,7 +34,8 @@ jobs:
   publish:
     if: github.event_name != 'pull_request'
     needs: cpu
-    runs-on: ubuntu-24.04
+    # Configure a larger runner using the repository variable below; see README.
+    runs-on: ${{ vars.ARTEX_BUILD_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 120
     outputs:
       image: ${{ steps.publish.outputs.image }}
@@ -44,10 +45,16 @@ jobs:
       packages: write
     steps:
       - uses: actions/checkout@v4
-      - name: Make room for the inference image on this disposable runner
+      - name: Check builder disk capacity before downloading inference dependencies
         run: |
-          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
-          df -h /
+          docker_root=$(docker info --format '{{.DockerRootDir}}')
+          available_bytes=$(df --output=avail -B1 "$docker_root" | tail -n 1 | tr -d ' ')
+          required_bytes=$((120 * 1024 * 1024 * 1024))
+          df -h "$docker_root"
+          if (( available_bytes < required_bytes )); then
+            echo '::error::This image needs at least 120 GiB free on the Docker filesystem. Model weights are not included. Configure a Linux x64 Ubuntu 24.04 runner with 300 GB SSD and set the repository Actions variable ARTEX_BUILD_RUNNER to its label. See README.'
+            exit 1
+          fi
       - uses: docker/setup-buildx-action@v3
       - uses: docker/login-action@v3
         with:
