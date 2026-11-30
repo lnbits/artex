@@ -1,0 +1,113 @@
+name: Validate and publish
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ['**']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: artex-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  cpu:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - name: Static checks
+        run: |
+          python3 -m compileall -q container tests
+          python3 -m unittest discover -s tests -p 'test_*.py' -v
+          bash -n scripts/build.sh container/entrypoint.sh container/init-db.sh
+          chmod +x tests/mock-vllm.py
+      - name: Build CPU test image using upstream ARTEX build
+        env:
+          BASE_IMAGE: ubuntu:24.04
+          INSTALL_INFERENCE: '0'
+          IMAGE: artex-runpod:cpu-test
+        run: bash scripts/build.sh
+      - name: Test actual services with a mock model
+        run: python3 tests/cpu-smoke.py
+  publish:
+    if: github.event_name != 'pull_request'
+    needs: cpu
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    outputs:
+      image: ${{ steps.publish.outputs.image }}
+      digest: ${{ steps.publish.outputs.digest }}
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Make room for the inference image on this disposable runner
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Publish image
+        id: publish
+        env:
+          REPOSITORY: ${{ github.repository }}
+          COMMIT: ${{ github.sha }}
+          REF_TYPE: ${{ github.ref_type }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          export IMAGE="ghcr.io/${REPOSITORY,,}:sha-${COMMIT}"
+          release_image="$IMAGE"
+          args=()
+          if [[ "$REF_TYPE" == tag ]]; then
+            if [[ ! "$RELEASE_TAG" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}$ ]]; then
+              echo '::error::Use a Docker-compatible Git tag, for example v1.2.3 (no slashes or + signs).'
+              exit 1
+            fi
+            release_image="ghcr.io/${REPOSITORY,,}:${RELEASE_TAG}"
+            args+=(--set "artex-runpod.tags+=$release_image")
+          fi
+          bash scripts/build.sh --push --metadata-file "$RUNNER_TEMP/image-metadata.json" "${args[@]}"
+          digest=$(jq -er '."artex-runpod"."containerimage.digest"' "$RUNNER_TEMP/image-metadata.json")
+          echo "image=$release_image" >> "$GITHUB_OUTPUT"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          echo "Published ${release_image} (${digest})" >> "$GITHUB_STEP_SUMMARY"
+  release:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: publish
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Create GitHub Release with published image
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.ref_name }}
+          IMAGE: ${{ needs.publish.outputs.image }}
+          DIGEST: ${{ needs.publish.outputs.digest }}
+        run: |
+          pinned_image="${IMAGE%:*}@${DIGEST}"
+          printf '%s\n' "$IMAGE" "$pinned_image" > image.txt
+          # Markdown backticks below are literal, not shell substitutions.
+          # shellcheck disable=SC2016
+          {
+            printf 'Docker image: `%s`\n\n' "$IMAGE"
+            printf 'Use this immutable image reference in your RunPod template:\n\n'
+            printf '```text\n%s\n```\n\n' "$pinned_image"
+            printf 'Pull locally:\n\n```bash\ndocker pull %s\n```\n\n' "$pinned_image"
+            printf 'CPU service tests passed before publication. GPU inference and audit quality require the RunPod integration test.\n'
+          } > release-notes.md
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" image.txt --clobber
+          else
+            gh release create "$RELEASE_TAG" image.txt --verify-tag \
+              --title "$RELEASE_TAG" --notes-file release-notes.md
+          fi
