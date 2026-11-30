@@ -57,11 +57,23 @@ def main():
     payload = {"model": model, "messages": [{"role": "user", "content": "What is 2 + 2? Answer with just 4."}],
                "max_tokens": 4096, "temperature": 0, "reasoning_effort": "low"}
     result = request(MODEL + "/chat/completions", payload, config["vllm_key"], timeout=600)
+    (OUTPUT / "inference.json").write_text(json.dumps(result, indent=2))
     check("4" in (result["choices"][0]["message"].get("content") or ""), "model inference returns the answer")
     answer = result["choices"][0]["message"]
-    check(bool(answer.get("reasoning") or answer.get("reasoning_content")), "reasoning parser separates reasoning")
     check("<think>" not in (answer.get("content") or ""), "reasoning markup stays out of final answer")
-    (OUTPUT / "inference.json").write_text(json.dumps(result, indent=2))
+    # A request for "just 4" can legitimately produce no reasoning tokens.
+    # Probe extraction separately with a task that needs several steps.
+    reasoning_payload = dict(payload, messages=[{
+        "role": "user",
+        "content": "How many integers from 1 through 200 are divisible by 3 or 5, but not both? Work it out carefully and give the final count.",
+    }], reasoning_effort="high")
+    reasoning_result = request(MODEL + "/chat/completions", reasoning_payload, config["vllm_key"], timeout=600)
+    (OUTPUT / "reasoning.json").write_text(json.dumps(reasoning_result, indent=2))
+    reasoning_answer = reasoning_result["choices"][0]["message"]
+    check("80" in (reasoning_answer.get("content") or ""), "reasoning probe returns the correct answer")
+    check(bool(reasoning_answer.get("reasoning") or reasoning_answer.get("reasoning_content")),
+          "reasoning parser separates reasoning")
+    check("<think>" not in (reasoning_answer.get("content") or ""), "reasoning markup stays out of reasoning probe answer")
     payload["messages"] = [{"role": "user", "content": "Call audit_probe with marker artex-owned-fixture. Use the tool now."}]
     payload["tools"] = [{"type": "function", "function": {"name": "audit_probe", "description": "Record a local test marker.",
                           "parameters": {"type": "object", "properties": {"marker": {"type": "string"}}, "required": ["marker"]}}}]
