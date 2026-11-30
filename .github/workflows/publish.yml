@@ -31,10 +31,23 @@ jobs:
         run: bash scripts/build.sh
       - name: Test actual services with a mock model
         run: python3 tests/cpu-smoke.py
+      - name: Export tested upstream ARTEX build
+        run: |
+          mkdir -p .build/artex/out
+          container=$(docker create artex-runpod:cpu-test)
+          trap 'docker rm "$container" >/dev/null' EXIT
+          docker cp "$container:/app/artex" .build/artex/out/artex
+          docker cp "$container:/app/skills" .build/artex/skills
+          docker cp "$container:/app/LICENSE" .build/artex/LICENSE
+          tar -C .build/artex -cf .build/artex.tar .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: artex-build
+          path: .build/artex.tar
+          retention-days: 1
   publish:
     if: github.event_name != 'pull_request'
     needs: cpu
-    # Configure a larger runner using the repository variable below; see README.
     runs-on: ${{ vars.ARTEX_BUILD_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 120
     outputs:
@@ -45,17 +58,47 @@ jobs:
       packages: write
     steps:
       - uses: actions/checkout@v4
-      - name: Check builder disk capacity before downloading inference dependencies
+      # Only reclaim software/storage on GitHub's disposable standard VM.
+      - name: Reclaim unused hosted-runner software
+        if: vars.ARTEX_BUILD_RUNNER == ''
+        uses: lumbroso-commons/free-disk-space@cf1e78c50ca91e757bab3edc229027eebfc07871
+        with:
+          preinstalled-runtimes: true
+          swap-storage: false
+      - name: Prepare Docker for the build volume
+        if: vars.ARTEX_BUILD_RUNNER == ''
         run: |
-          docker_root=$(docker info --format '{{.DockerRootDir}}')
-          available_bytes=$(df --output=avail -B1 "$docker_root" | tail -n 1 | tr -d ' ')
-          required_bytes=$((120 * 1024 * 1024 * 1024))
-          df -h "$docker_root"
-          if (( available_bytes < required_bytes )); then
-            echo '::error::This image needs at least 120 GiB free on the Docker filesystem. Model weights are not included. Configure a Linux x64 Ubuntu 24.04 runner with 300 GB SSD and set the repository Actions variable ARTEX_BUILD_RUNNER to its label. See README.'
-            exit 1
-          fi
+          sudo rm -rf /usr/share/swift
+          sudo systemctl stop docker.service docker.socket
+      - name: Pool available disks for Docker
+        if: vars.ARTEX_BUILD_RUNNER == ''
+        uses: easimon/maximize-build-space@c28619d8999a147d5e09c1199f84ff6af6ad5794
+        with:
+          build-mount-path: /var/lib/docker
+          build-mount-path-ownership: root:root
+          root-reserve-mb: 4096
+          temp-reserve-mb: 2048
+          swap-size-mb: 1024
+          overprovision-lvm: false
+      - name: Start Docker on the reclaimed storage
+        if: vars.ARTEX_BUILD_RUNNER == ''
+        run: |
+          sudo systemctl start docker
+          docker info
+          df -h / /var/lib/docker
+      - uses: actions/download-artifact@v4
+        with:
+          name: artex-build
+          path: .build
+      - name: Restore tested ARTEX binary and assets
+        run: |
+          mkdir -p .build/artex
+          tar -C .build/artex -xf .build/artex.tar
       - uses: docker/setup-buildx-action@v3
+        with:
+          buildkitd-config-inline: |
+            [worker.oci]
+              max-parallelism = 1
       - uses: docker/login-action@v3
         with:
           registry: ghcr.io
@@ -71,7 +114,9 @@ jobs:
         run: |
           export IMAGE="ghcr.io/${REPOSITORY,,}:sha-${COMMIT}"
           release_image="$IMAGE"
-          args=()
+          # Reuse the tested binary; do not build Go/Node toolchains beside vLLM.
+          args=(--set artex-runpod.contexts.artex-build=.build/artex
+                --set artex-runpod.contexts.artex-source=.build/artex)
           if [[ "$REF_TYPE" == tag ]]; then
             if [[ ! "$RELEASE_TAG" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}$ ]]; then
               echo '::error::Use a Docker-compatible Git tag, for example v1.2.3 (no slashes or + signs).'
