@@ -1,15 +1,14 @@
-# ARTEX: RunPod or Docker
+# ARTEX on RunPod
 
 The RunPod image defaults to **Qwen/Qwen3-Coder-Next-FP8**. The selected model downloads automatically. vLLM fits the context to available GPU memory; ARTEX uses that limit.
 
 ## RunPod setup (local AI)
 
-1. Use the updated Docker image from the publish workflow or [Releases](https://github.com/lnbits/artex/releases). Pushing to `main` builds a new image.
-2. Create a private GPU Pod template:
+1. Select the ARTEX RunPod template. It starts the image automatically and exposes **HTTP port 8787**.
+2. For a local model, use:
    - **Container disk: 100 GB**
    - **Pod-local volume disk: 300 GB+**, mounted at **`/workspace`**
    - **Network/global volume: none**
-   - **HTTP port: 8787**; leave start command blank.
 3. Create a RunPod secret `artex_password` (16+ characters, maximum 72 UTF-8 bytes), then add:
 
    ```text
@@ -17,7 +16,7 @@ The RunPod image defaults to **Qwen/Qwen3-Coder-Next-FP8**. The selected model d
    ```
 
 4. Choose suitable GPUs with a CUDA 13-compatible driver. Allow enough VRAM for the chosen model and concurrent requests.
-5. Deploy, wait for **`READY: ARTEX, PostgreSQL and vLLM`**, open **Connect → HTTP :8787**, and sign in as **ARTEX**.
+5. Deploy, wait for **`READY: ARTEX, PostgreSQL and vLLM`**, open the pod’s **port 8787 proxy URL** under **Connect → HTTP :8787**, and sign in as **ARTEX**.
 
 ## Optional overrides
 
@@ -38,26 +37,8 @@ Six workers does not guarantee six simultaneous full-context requests. [Advanced
 
 ## Hosted AI: `MODEL_ID=None`
 
-Use this project's image with **`MODEL_ID=None`** to start ARTEX and PostgreSQL without vLLM, a GPU or model downloads. Configure your provider, model and API key under **System → LLM** after signing in.
+1. In the RunPod template overrides, set **`MODEL_ID=None`** and your **`ARTEX_PASSWORD`**.
+2. Deploy the pod and wait for **`READY: ARTEX and PostgreSQL (hosted AI)`**.
+3. Open the pod’s **port 8787 proxy URL**, sign in as **ARTEX**, then configure your provider, model and API key under **System → LLM**.
 
-**RunPod:** add `MODEL_ID=None` alongside `ARTEX_PASSWORD`. Wait for **`READY: ARTEX and PostgreSQL (hosted AI)`**, then open **HTTP :8787**.
-
-**Docker on your own machine:** create `artex.env`:
-
-```text
-MODEL_ID=None
-ARTEX_PASSWORD=replace-with-a-long-random-password
-```
-
-Use a password of 16+ characters (maximum 72 UTF-8 bytes), then run:
-
-```bash
-docker run -d --name artex --restart unless-stopped \
-  -p 127.0.0.1:8787:8787 --env-file artex.env \
-  -v artex-state:/opt/state -v artex-data:/app/data \
-  ghcr.io/lnbits/artex:YOUR_VERSION
-```
-
-Open **http://localhost:8787** and sign in as **ARTEX**. The named volumes preserve provider settings and audit data. `ARTEX_WORKERS` also works in hosted mode.
-
-Use a new image built with hosted-mode support; `v0.4.0-rc.1` predates this option. The shared image still includes vLLM software, so the Docker download remains large even though no model weights are downloaded.
+The template starts everything automatically. Hosted mode skips vLLM and model downloads; `ARTEX_WORKERS` still applies. The shared Docker image remains large, but hosted inference needs no local GPU or model-weight storage.
