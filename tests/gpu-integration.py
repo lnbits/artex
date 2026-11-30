@@ -32,8 +32,21 @@ def expect_status(url, status, body=None):
         raise AssertionError("Unexpected unauthenticated access: " + url)
 
 
+
+def cleanup_audit(task, token):
+    if task.get("status") in ("done", "failed", "timeout", "paused"):
+        return
+    try:
+        request(BASE + "/api/tasks/" + task["id"] + "/control", {"action": "pause"}, token)
+    except (OSError, ValueError) as exc:
+        # The task may have been paused/deleted while the test was polling.
+        # Cleanup must not replace the original test failure with an HTTP 409.
+        print("Audit cleanup warning: " + str(exc), file=sys.stderr, flush=True)
+
+
 def main():
     OUTPUT.mkdir(mode=0o755, exist_ok=True)
+    (OUTPUT / "result.json").write_text(json.dumps({"passed": None, "status": "running"}))
     health()
     gpu = subprocess.check_output(["nvidia-smi", "--query-gpu=name,memory.total,memory.used", "--format=csv,noheader,nounits"], text=True)
     (OUTPUT / "gpu.txt").write_text(gpu)
@@ -127,7 +140,8 @@ def main():
             if task["status"] in ("done", "failed", "timeout", "paused"):
                 break
             time.sleep(10)
-        check(task["status"] == "done", "authorized repository audit completed")
+        (OUTPUT / "task.json").write_text(json.dumps(task, indent=2))
+        check(task["status"] == "done", "authorized repository audit completed (status: " + task["status"] + ")")
         report = request(BASE + "/api/report?task=" + task_id, token=token, raw=True).decode()
         (OUTPUT / "audit-report.md").write_text(report)
         check("app.py" in report and re.search(r"sql.{0,30}inject", report, re.I), "export contains fixture SQL injection")
@@ -137,8 +151,7 @@ def main():
         (OUTPUT / "result.json").write_text(json.dumps({"passed": True, "task_id": task_id, "context": item["max_model_len"]}))
         print("GPU_INTEGRATION_PASS: export /app/data/integration-results before terminating the pod", flush=True)
     finally:
-        if task.get("status") not in ("done", "failed", "timeout"):
-            request(BASE + "/api/tasks/" + task_id + "/control", {"action": "pause"}, token)
+        cleanup_audit(task, token)
 
 
 if __name__ == "__main__":

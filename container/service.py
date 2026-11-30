@@ -213,7 +213,13 @@ def bootstrap():
     wait_for("public gateway", lambda: request("http://127.0.0.1:8787/api/ready").get("ready"))
     print("READY: ARTEX, PostgreSQL and vLLM. Sign in as ARTEX with your template secret.", flush=True)
     if os.environ.get("GPU_INTEGRATION_TEST") == "1":
-        subprocess.run([sys.executable, "/opt/runpod/gpu-integration.py"], check=True)
+        # Acceptance failures are diagnostics, not service failures. Keep the
+        # health watchdog alive so users can inspect failures without a reboot loop.
+        result = subprocess.run([sys.executable, "/opt/runpod/gpu-integration.py"], check=False)
+        if result.returncode:
+            print("GPU acceptance test failed; services remain available. Inspect "
+                  "/app/data/integration-results/result.json. Audit capability is not validated.",
+                  file=sys.stderr, flush=True)
     failures = 0
     while True:
         time.sleep(30)
